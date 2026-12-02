@@ -161,13 +161,13 @@ if __name__ == '__main__':
         '--temp',
         type=float,
         default=0.1,
-        help='temperature for adaptive sampling'
+        help='temperature for sampling'
     )
     parser.add_argument(
         '--noise',
         type=float,
         default=0.1,
-        help='noise for adaptive sampling'
+        help='noise for sampling'
     )
     parser.add_argument(
         '--num_step',
@@ -176,10 +176,12 @@ if __name__ == '__main__':
         help='number of step for adaptive sampling'
     )
     parser.add_argument(
+        '--threshold',
         '--thershold',
+        dest='thershold',
         type=float,
         default=0.5,
-        help='thershold for adaptive sampling'
+        help='threshold for adaptive sampling'
     )
     parser.add_argument(
         '--argmax_final',
@@ -317,6 +319,7 @@ if __name__ == '__main__':
                         argmax_final=argmax_final,
                         noise=noise,
                         mask_interact=False,
+                        temp=temp,
                     )
                 elif sample_scheme == 'adaptive':
                     samples,logits = ema_flow.ema_model.adaptive_sample(os.path.join(data_path,pdb),num_step=num_step,argmax_final=argmax_final,temp=temp,noise = noise,threshold=thershold)

@@ -171,6 +171,12 @@ def main():
                         help="Max steps for adaptive sampling")
     parser.add_argument("--threshold",  type=float, default=0.9,
                         help="Confidence threshold for adaptive sampling")
+    parser.add_argument("--temp",       type=float, default=None,
+                        help="Sampling temperature (default: 0.1 for adaptive, 1.0 for fixed)")
+    parser.add_argument("--noise",      type=float, default=1.0,
+                        help="Re-masking noise level during sampling")
+    parser.add_argument("--argmax_final", type=int, choices=[0, 1], default=1,
+                        help="Use argmax for final/step decoding (1=True, 0=False)")
     args = parser.parse_args()
 
     device = torch.device(args.device)
@@ -181,14 +187,25 @@ def main():
     true_tokens =  data["residue_token"][data["is_center"] & data["is_protein"]]
 
     # Run sampling
+    argmax_final = bool(args.argmax_final)
     if args.method == "fixed":
-        samples, logits = ema_flow.ema_model.sample(args.pdb, dt=args.dt, argmax_final=True)
+        temp = 1.0 if args.temp is None else args.temp
+        samples, logits = ema_flow.ema_model.sample(
+            args.pdb,
+            dt=args.dt,
+            argmax_final=argmax_final,
+            noise=args.noise,
+            temp=temp,
+        )
     else:
+        temp = 0.1 if args.temp is None else args.temp
         samples, logits = ema_flow.ema_model.adaptive_sample(
             args.pdb,
             num_step=args.steps,
             threshold=args.threshold,
-            argmax_final=True
+            temp=temp,
+            noise=args.noise,
+            argmax_final=argmax_final,
         )
     samples = samples.squeeze()
 

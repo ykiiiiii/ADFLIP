@@ -58,8 +58,19 @@ class DiscreteFlow_AA(nn.Module):
         self.min_t = min_t
         self.sample_save_path = sample_save_path
         self.label_smoothing = config.training.label_smoothing
+        self._std_aa_indices = sorted(
+            residue_tokens[res3]
+            for res1, res3 in restype_1to3.items()
+            if res1 != "X" and res3 in residue_tokens
+        )
         if sidechain_packing:
             self.sc,self.infer_cfg = self.load_sc_model(device = next(self.model.parameters()).device,num_models = num_sc_models)
+
+    def _mask_non_aa_logits(self, logits: torch.Tensor) -> torch.Tensor:
+        """Mask out non-standard-AA tokens (<PAD>, <MASK>, <UNK>, nucleotides) before sampling."""
+        valid_mask = torch.zeros(logits.size(-1), dtype=torch.bool, device=logits.device)
+        valid_mask[self._std_aa_indices] = True
+        return logits.masked_fill(~valid_mask, float("-inf"))
 
 
     def load_sc_model(self,device,num_models=3):
@@ -291,6 +302,8 @@ class DiscreteFlow_AA(nn.Module):
         return data, pdb_path, save_folder, device
 
     def adaptive_sample(self, pdb_path, num_step=10, argmax_final=True,temp = 0.1,noise=1,threshold=0.8,regular_residue =True):
+        if temp <= 0:
+            raise ValueError(f"temp must be positive, got {temp}")
 
         self.model.eval()
         data, pdb_path, sample_save_folder, device = self._prepare_sampling_io(pdb_path)
@@ -315,18 +328,19 @@ class DiscreteFlow_AA(nn.Module):
         while t <= 1.0:
             data, noisy_data = self.corrupt_data_by_sample(data, t, samples)
             logits, _ = self.model(noisy_data, torch.tensor([[t]], device=device))
+            sample_logits = self._mask_non_aa_logits(logits) if regular_residue else logits
 
-            rr =(logits.argmax(dim=1) == true_tokens).sum()/true_tokens.shape[0]
+            rr =(sample_logits.argmax(dim=1) == true_tokens).sum()/true_tokens.shape[0]
             print('time:', round(t,3), round(rr.item(),4),'context_num',noisy_data['residue_token'].shape[1])
 
             if round(t,3) >= 1.0 or sample_times >= num_step:
                 if argmax_final:
-                    samples_final = logits.argmax(dim=-1).view(B, T)
+                    samples_final = sample_logits.argmax(dim=-1).view(B, T)
                     samples_mask = samples == residue_tokens["<MASK>"]
                     samples[samples_mask] = samples_final[samples_mask]
                 else:
                     samples_final = torch.multinomial(
-                        F.softmax(logits, dim=-1).view(B * T, -1), num_samples=1
+                        F.softmax(sample_logits / temp, dim=-1).view(B * T, -1), num_samples=1
                     ).view(B, T)
                     samples_mask = samples == residue_tokens["<MASK>"]
                     samples[samples_mask] = samples_final[samples_mask]
@@ -334,7 +348,7 @@ class DiscreteFlow_AA(nn.Module):
                 print('final rr:',(samples == true_tokens).sum().item()/true_tokens.shape[0])
                 return samples,logits
 
-            pt_x1_probs = F.softmax(logits/temp, dim=-1)  # (B, T, V_size)
+            pt_x1_probs = F.softmax(sample_logits/temp, dim=-1)  # (B, T, V_size)
 
             conserve_mask = (pt_x1_probs.max(dim=-1)[0] > threshold).view(B, T)
             conserve_sample = pt_x1_probs.argmax(dim=-1).view(B, T)
@@ -370,10 +384,10 @@ class DiscreteFlow_AA(nn.Module):
             step_probs = torch.clamp(step_probs, min=0.0, max=1.0)
 
             no_mask_prob = step_probs.clone()
-            no_mask_prob[0,:,residue_tokens['<MASK>']] = 0  
-            if (no_mask_prob.sum(dim=-1) <= 0).sum() > 0:  
-                
-                no_mask_prob[no_mask_prob.sum(dim=-1) != 1] = pt_x1_probs.view(B, T,-1)[no_mask_prob.sum(dim=-1) != 1].to(no_mask_prob.dtype)
+            no_mask_prob[:, :, residue_tokens['<MASK>']] = 0
+            zero_rows = no_mask_prob.sum(dim=-1) <= 0
+            if zero_rows.any():
+                no_mask_prob[zero_rows] = pt_x1_probs.view(B, T, -1)[zero_rows].to(no_mask_prob.dtype)
 
 
             samples = torch.multinomial(
@@ -391,7 +405,12 @@ class DiscreteFlow_AA(nn.Module):
 
 
 
-    def sample(self, pdb_path, dt=0.1, argmax_final=True,noise=1,mask_interact=False):
+    def sample(self, pdb_path, dt=0.1, argmax_final=True,noise=1,mask_interact=False,temp=1.0,regular_residue=True):
+        if dt <= 0:
+            raise ValueError(f"dt must be positive, got {dt}")
+        if temp <= 0:
+            raise ValueError(f"temp must be positive, got {temp}")
+
         self.model.eval()
         data, pdb_path, sample_save_folder, device = self._prepare_sampling_io(pdb_path)
         designable_mask = data["is_center"].bool() & data["is_protein"].bool()
@@ -414,18 +433,19 @@ class DiscreteFlow_AA(nn.Module):
         while t <= 1.0:
             data, noisy_data = self.corrupt_data_by_sample(data, t, samples)
             logits, _ = self.model(noisy_data, torch.tensor([[t]], device=device))
+            sample_logits = self._mask_non_aa_logits(logits) if regular_residue else logits
 
-            rr = (logits.argmax(dim=1) == true_tokens).sum()/true_tokens.shape[0]
+            rr = (sample_logits.argmax(dim=1) == true_tokens).sum()/true_tokens.shape[0]
             print('time:', round(t,3), round(rr.item(),4),'context_num',noisy_data['residue_token'].shape[1])
 
             if round(t,3) >= 1.0 or dt >=1.0:
                 if argmax_final:
-                    samples_final = logits.argmax(dim=-1).view(B, T)
+                    samples_final = sample_logits.argmax(dim=-1).view(B, T)
                     samples_mask = samples == residue_tokens["<MASK>"]
                     samples[samples_mask] = samples_final[samples_mask]
                 else:
                     samples_final = torch.multinomial(
-                        F.softmax(logits, dim=-1).view(B * T, -1), num_samples=1
+                        F.softmax(sample_logits / temp, dim=-1).view(B * T, -1), num_samples=1
                     ).view(B, T)
                     samples_mask = samples == residue_tokens["<MASK>"]
                     samples[samples_mask] = samples_final[samples_mask]
@@ -433,12 +453,13 @@ class DiscreteFlow_AA(nn.Module):
                 print('final rr:',(samples == true_tokens).sum().item()/true_tokens.shape[0])
                 return samples,logits
 
-            pt_x1_probs = F.softmax(logits, dim=-1)  # (B, T, V_size)
+            step_dt = min(dt, 1.0 - t)
+            pt_x1_probs = F.softmax(sample_logits / temp, dim=-1)  # (B, T, V_size)
 
             # --- Forward transition: masked positions get probability of each token ---
             sample_is_mask = (samples == residue_tokens["<MASK>"]).view(B, T, 1).float()
             step_probs = (
-                dt * pt_x1_probs * ((1 + noise * t) / ((1 - t)))
+                step_dt * pt_x1_probs * ((1 + noise * t) / ((1 - t)))
             )  # (B, T, V_size)
 
             step_probs = step_probs * sample_is_mask
@@ -448,7 +469,7 @@ class DiscreteFlow_AA(nn.Module):
                 torch.tensor(residue_tokens["<MASK>"]),
                 num_classes=logits.size(-1),
             ).view(1, 1, -1).to(device)
-            step_probs += dt * (1 - sample_is_mask) * mask_onehot * noise
+            step_probs += step_dt * (1 - sample_is_mask) * mask_onehot * noise
 
             # --- Normalize: remaining mass assigned to current token ---
             step_probs = torch.clamp(step_probs, min=0.0, max=1.0)
@@ -467,7 +488,10 @@ class DiscreteFlow_AA(nn.Module):
             step_probs = torch.clamp(step_probs, min=0.0, max=1.0)
 
             no_mask_prob = step_probs.clone()
-            no_mask_prob[0,:,residue_tokens['<MASK>']] = 0
+            no_mask_prob[:, :, residue_tokens['<MASK>']] = 0
+            zero_rows = no_mask_prob.sum(dim=-1) <= 0
+            if zero_rows.any():
+                no_mask_prob[zero_rows] = pt_x1_probs.view(B, T, -1)[zero_rows].to(no_mask_prob.dtype)
 
             if argmax_final:
                 samples = no_mask_prob.argmax(dim=-1).view(B, T)
@@ -488,7 +512,7 @@ class DiscreteFlow_AA(nn.Module):
             if mask_interact:
                 samples[:,interact_res_index] = residue_tokens['<MASK>']
 
-            t = t + dt
+            t = min(t + dt, 1.0)
 
 
     def forward(self, data):
